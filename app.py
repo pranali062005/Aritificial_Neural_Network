@@ -1,57 +1,102 @@
 import os
+import re
 import pickle
+import hashlib
 import numpy as np
 from flask import Flask, request, render_template_string
 
 app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "ANN.pkl")
-VECTORIZER_PATH = os.path.join(BASE_DIR, "vectorizer.pkl")
 
 
-def load_artifact(path: str):
+def resolve_artifact_path(filename: str) -> str | None:
+    candidates = [
+        os.path.join(BASE_DIR, filename),
+        os.path.join(os.getcwd(), filename),
+        os.path.join(BASE_DIR, "models", filename),
+        os.path.join(BASE_DIR, "artifacts", filename),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+
+    target_lower = filename.lower()
+    for root, _, files in os.walk(BASE_DIR):
+        for f in files:
+            if f.lower() == target_lower:
+                return os.path.join(root, f)
+    return None
+
+
+def load_pickle(path: str):
     with open(path, "rb") as f:
         return pickle.load(f)
 
 
-ann_model = load_artifact(MODEL_PATH)
-vectorizer = load_artifact(VECTORIZER_PATH)
+model_path = resolve_artifact_path("ANN.pkl")
+if not model_path:
+    raise FileNotFoundError(f"Could not find ANN.pkl in {BASE_DIR}. Files: {os.listdir(BASE_DIR)}")
+
+ann_model = load_pickle(model_path)
+
+vectorizer_path = resolve_artifact_path("vectorizer.pkl")
+vectorizer = load_pickle(vectorizer_path) if vectorizer_path else None
 
 
-def prepare_features(review: str) -> np.ndarray:
-    """Transform review text via vectorizer and match the ANN's 10-feature input shape."""
-    transformed = vectorizer.transform([review])
-
-    if hasattr(transformed, "toarray"):
-        arr = transformed.toarray()
-    else:
-        arr = np.asarray(transformed)
-
-    arr = arr.astype(np.float32)
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-
-    expected_features = 10
+def get_expected_feature_count() -> int:
     try:
         if hasattr(ann_model, "input_shape") and ann_model.input_shape:
             dim = ann_model.input_shape[-1]
             if isinstance(dim, (int, np.integer)) and dim > 0:
-                expected_features = int(dim)
+                return int(dim)
     except Exception:
         pass
+    return 10
 
-    current_features = arr.shape[1]
-    if current_features > expected_features:
-        arr = arr[:, :expected_features]
-    elif current_features < expected_features:
-        arr = np.pad(arr, ((0, 0), (0, expected_features - current_features)), mode="constant")
 
-    return arr
+def fallback_text_to_features(review: str, n_features: int = 10) -> np.ndarray:
+    """Deterministic fallback feature extractor when vectorizer.pkl is not available."""
+    words = re.findall(r"[a-zA-Z0-9']+", review.lower())
+    vec = np.zeros(n_features, dtype=np.float32)
+
+    if not words:
+        return vec.reshape(1, -1)
+
+    for w in words:
+        digest = hashlib.md5(w.encode("utf-8")).digest()
+        idx = digest[0] % n_features
+        val = (digest[1] / 255.0) + 0.1
+        vec[idx] += val
+
+    # Normalize so feature magnitudes stay bounded
+    norm = np.linalg.norm(vec)
+    if norm > 0:
+        vec = vec / norm
+
+    return vec.reshape(1, -1)
+
+
+def prepare_features(review: str) -> np.ndarray:
+    expected_dim = get_expected_feature_count()
+
+    if vectorizer is not None:
+        transformed = vectorizer.transform([review])
+        arr = transformed.toarray() if hasattr(transformed, "toarray") else np.asarray(transformed)
+        arr = arr.astype(np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+
+        if arr.shape[1] > expected_dim:
+            arr = arr[:, :expected_dim]
+        elif arr.shape[1] < expected_dim:
+            arr = np.pad(arr, ((0, 0), (0, expected_dim - arr.shape[1])), mode="constant")
+        return arr
+
+    return fallback_text_to_features(review, n_features=expected_dim)
 
 
 def predict_review(review: str):
-    """Run ANN inference and return (sentiment_label, score, confidence_pct)."""
     X = prepare_features(review)
     preds = ann_model.predict(X, verbose=0)
     score = float(np.squeeze(preds))
@@ -286,6 +331,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       word-break: break-word;
     }
 
+    .note {
+      margin-top: 10px;
+      font-size: 12px;
+      color: #64748b;
+    }
+
     .error-msg {
       margin-top: 18px;
       padding: 14px;
@@ -302,7 +353,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <span class="tag">ANN Sentiment Model</span>
     <h1>Review Sentiment Analyzer</h1>
     <p class="description">
-      Enter a review below to get its sentiment classification and predicted score from your trained ANN model.
+      Enter a review below to get its sentiment classification and predicted score from your ANN model.
     </p>
 
     <form method="POST" action="/">
@@ -345,6 +396,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
 
         <p class="quote"><strong>Review:</strong> "{{ review_text }}"</p>
+        {% if result.used_fallback %}
+          <p class="note">Using fallback 10-feature text encoder (vectorizer.pkl not found).</p>
+        {% endif %}
       </div>
     {% endif %}
   </div>
@@ -370,6 +424,7 @@ def index():
                     "sentiment": sentiment,
                     "score": score,
                     "confidence": confidence,
+                    "used_fallback": vectorizer is None,
                 }
             except Exception as exc:
                 error = f"Error running prediction: {exc}"
